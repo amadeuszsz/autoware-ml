@@ -9,26 +9,28 @@ SparseDrive (experimental) is a temporal lidar model built on sparse instances. 
 - Detection and tracking: `PTv3Det3DFeaturePyramid` fuses the deepest encoder stage top-down into finer ones and feeds a `Sparse4DHead`. Its queries sample the sparse voxels and one dense BEV level at keypoints around their anchors, predict velocity, and carry the most confident instances from one frame of a scenario to the next.
 - Segmentation: the PTv3 decoder head `PTv3Seg3DDecoderHead` labels every point.
 - Agent motion: the SparseDrive `MotionHead` predicts the trajectories of the tracked agents from the detection queries and their history. It is attached with `model.motion_head`, without it the model detects, tracks and segments only.
+- Online map: the SparseDrive `OnlineMapHead` predicts lane markings, road borders and crosswalks from the lidar as polylines, decoding its own temporal queries over the fused stages of the detection head. The motion queries attend to its most confident queries. It is attached with `model.online_map_head`, exactly together with a motion head whose `num_map_keys` is positive.
 
 The model streams the frames of every scenario in order, so it trains and runs on scenes at a steady frame rate, such as 10 Hz scenes, see `StreamingDataModule`.
 
 ## Summary
 
-| Property     | Value                                                                                        |
-| ------------ | -------------------------------------------------------------------------------------------- |
-| Task         | 3D object detection and tracking, 3D semantic segmentation, agent motion                     |
-| Modality     | LiDAR                                                                                        |
-| Input        | Stream of single point clouds of x, y, z and intensity                                       |
-| Output       | Tracked 3D boxes/scores/classes and point-wise semantic labels, agent trajectories           |
-| Architecture | PTv3 encoder, Sparse4D detection head and PTv3 segmentation decoder, SparseDrive motion head |
-| Datasets     | T4Dataset                                                                                    |
+| Property     | Value                                                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------ |
+| Task         | 3D object detection and tracking, 3D semantic segmentation, agent motion, online map                         |
+| Modality     | LiDAR                                                                                                        |
+| Input        | Stream of single point clouds of x, y, z and intensity                                                       |
+| Output       | Tracked 3D boxes/scores/classes, point-wise semantic labels, agent trajectories, map polylines               |
+| Architecture | PTv3 encoder, Sparse4D detection head and PTv3 segmentation decoder, SparseDrive motion and online map heads |
+| Datasets     | T4Dataset                                                                                                    |
 
 ## Available Configurations
 
-| Config Name                                      | Task                                  | Dataset   | Head              | Range | Purpose                                         |
-| ------------------------------------------------ | ------------------------------------- | --------- | ----------------- | ----- | ----------------------------------------------- |
-| `multi/sparsedrive/t4dataset/base_voxel012_122m` | segmentation3d + detection3d          | T4Dataset | Sparse4D          | 122 m | Joint segmentation + temporal detection         |
-| `multi/sparsedrive/t4dataset/base_motion`        | segmentation3d + detection3d + motion | T4Dataset | Sparse4D + motion | 122 m | Agent motion add-on of a SparseDrive experiment |
+| Config Name                                      | Task                                  | Dataset   | Head                    | Range | Purpose                                         |
+| ------------------------------------------------ | ------------------------------------- | --------- | ----------------------- | ----- | ----------------------------------------------- |
+| `multi/sparsedrive/t4dataset/base_voxel012_122m` | segmentation3d + detection3d          | T4Dataset | Sparse4D                | 122 m | Joint segmentation + temporal detection         |
+| `multi/sparsedrive/t4dataset/base_motion`        | segmentation3d + detection3d + motion | T4Dataset | Sparse4D + motion       | 122 m | Agent motion add-on of a SparseDrive experiment |
+| `multi/sparsedrive/t4dataset/base_online_map`    | segmentation3d + detection3d + motion | T4Dataset | Sparse4D + motion + map | 122 m | Online map add-on of a motion experiment        |
 
 The rows are bases. They declare the classes the model trains and require the taxonomy that folds the labels of the database onto them, so an experiment that binds one lives in an external config root, see [Configuration](../user-guide/configuration.md#external-configs-and-scenario-lists).
 
@@ -38,32 +40,37 @@ The `base_motion` add-on composes after the base and attaches the agent motion h
 
 The model aligns every agent track of the `motion` dataset task, described in [Dataset Schema](../databases/schemas.md#motion-struct-fields), with its box slot by instance id.
 
+The `base_online_map` add-on composes after `base_motion` and attaches the online map head. The lanelet2 map of every scene gives its training targets only, the model predicts the map from the lidar and needs no map at runtime. `model.online_map_supervised: false` keeps the map head feeding the motion head without the map loss and metrics, for batches without map elements.
+
 ## Training
 
-The Sparse4D head starts from k-means anchors of the training boxes and the motion head from anchors of the training futures. The `anchor_recipe` of every head sets how they are derived, and [Adding Models](../contributing/adding-models.md#key-points) describes how training builds them into the anchor cache and how weights carry them.
+The Sparse4D head starts from k-means anchors of the training boxes, the motion head from anchors of the training futures and the online map head from anchors of the training map elements. The `anchor_recipe` of every head sets how they are derived, and [Adding Models](../contributing/adding-models.md#key-points) describes how training builds them into the anchor cache and how weights carry them.
 
 ## Deployment
 
 The `lidar_encoder` and `seg3d_head` graphs are the PTv3 ones, see [PointTransformerV3](ptv3.md#split-export-module-contract). The other graphs are:
 
 - `det3d_head` - the temporal Sparse4D graph. It consumes the stage features from the finest pyramid stage to the deepest one with the pooling clusters and voxel coordinates in between, and takes the instance memory of the last frame (`temp_instance_feature`, `temp_anchor`, `temp_confidence`) with the continuity gate `temp_valid`, the frame gap `time_interval` and the transform `prev2current` from the last frame into the current one. The runtime opens the gate only for a frame gap within the `min_time_interval` and `max_time_interval` of the artifact metadata and passes `default_time_interval` otherwise. Besides the last decoder layer of every query (`classification`, `prediction`, `quality`) it returns the memory of the next frame (`temp_*_out`) and `temp_query_index_out`, the query every memory slot was selected from, which lets the runtime carry the track of a query into its slot. The runtime decodes every query into one box of its best class, scored by the class probability times the centerness, and keeps the top `num_output` boxes, nothing is suppressed, as `Sparse4DHead.decode_outputs` does for the metrics. Every decoder layer samples the stages with one `autoware::SparseDeformableAggregation` node, which reads the keypoints, the sampling weights and the padded features and dense int32 voxel lookups of every stage, and is served by the TensorRT plugin of the same name. With `lidar_sampling: sparse_bev` or `bev` the graph also projects the stages of `model.bbox_head.bev` onto dense BEV maps and reads them with one ONNX `GridSample` per level and decoder layer, and with `bev` it holds no plugin node.
-- `motion_head` - the SparseDrive motion graph, declared when a motion head is attached. The detection graph then also returns `instance_feature`, the last layer features of its queries. The motion graph consumes `instance_feature`, `prediction` and `classification` of the detection graph, its own history of the last frame (`queue_feature`, `queue_anchor`, `queue_map`, `queue_count`, `queue_age`), `carried_index`, the `temp_query_index_out` the detection graph returned for the last frame, and the `temp_valid` gate and `prev2current` transform the detection graph takes. It returns `agent_mode_logits` and `agent_trajectories`, the mode scores and the trajectories of every query, offsets from its box center in the current frame, and the history of the next frame (`queue_*_out`). The runtime resets the history together with the detection memory.
+- `motion_head` - the SparseDrive motion graph, declared when a motion head is attached. The detection graph then also returns `instance_feature`, the last layer features of its queries. The motion graph consumes `instance_feature`, `prediction` and `classification` of the detection graph, its own history of the last frame (`queue_feature`, `queue_anchor`, `queue_map`, `queue_count`, `queue_age`), `carried_index`, the `temp_query_index_out` the detection graph returned for the last frame, and the `temp_valid` gate and `prev2current` transform the detection graph takes. It returns `agent_mode_logits` and `agent_trajectories`, the mode scores and the trajectories of every query, offsets from its box center in the current frame, and the history of the next frame (`queue_*_out`). The runtime resets the history together with the detection memory. With an online map head it also consumes `map_instance_feature`, `map_anchor_embed` and `map_score` of the map graph.
+- `online_map_head` - the online map graph, declared when a map head is attached. It consumes the stage inputs of the detection graph and the memory of its own queries (`map_temp_instance_feature`, `map_temp_anchor`, `map_temp_confidence`) with the `temp_valid`, `time_interval` and `prev2current` inputs of the detection graph. It returns the map context the motion graph reads (`map_instance_feature`, `map_anchor_embed`, `map_score`) and its memory of the next frame (`map_temp_*_out`). With `model.export_online_map` it first returns `map_classification` and `map_prediction`, the class logits and the polylines of every query, x and y of every point in the lidar frame. The runtime resets the map memory together with the detection memory.
 
 ## Implementation
 
-| Path                                               | Description                                               |
-| -------------------------------------------------- | --------------------------------------------------------- |
-| `autoware_ml/models/sparsedrive/model.py`          | SparseDrive Lightning model wrapper                       |
-| `autoware_ml/models/sparsedrive/lidar_stages.py`   | Fused PTv3 stages and BEV maps the detection head samples |
-| `autoware_ml/models/sparsedrive/sparse4d_head.py`  | Sparse4D temporal query detection head                    |
-| `autoware_ml/models/sparsedrive/motion_head.py`    | Agent motion head on the detection queries                |
-| `autoware_ml/models/sparsedrive/instance_queue.py` | History of the motion head queries                        |
-| `autoware_ml/anchors/`                             | Anchor recipes of the Sparse4D and motion heads           |
-| `autoware_ml/ops/deformable_aggregation/`          | Sparse4D keypoint sampling export operators               |
-| `autoware_ml/datamodule/streaming_data_module.py`  | Datamodule streaming the frames of every scenario         |
-| `autoware_ml/datamodule/common/motion.py`          | Agent tracks of a record                                  |
-| `autoware_ml/metrics/motion/`                      | Agent motion metrics                                      |
-| `autoware_ml/configs/tasks/multi/sparsedrive/`     | SparseDrive experiment configurations                     |
+| Path                                                | Description                                                 |
+| --------------------------------------------------- | ----------------------------------------------------------- |
+| `autoware_ml/models/sparsedrive/model.py`           | SparseDrive Lightning model wrapper                         |
+| `autoware_ml/models/sparsedrive/lidar_stages.py`    | Fused PTv3 stages and BEV maps the detection head samples   |
+| `autoware_ml/models/sparsedrive/sparse4d_head.py`   | Sparse4D temporal query detection head                      |
+| `autoware_ml/models/sparsedrive/motion_head.py`     | Agent motion head on the detection queries                  |
+| `autoware_ml/models/sparsedrive/instance_queue.py`  | History of the motion head queries                          |
+| `autoware_ml/models/sparsedrive/online_map_head.py` | Online map head predicting polylines                        |
+| `autoware_ml/datamodule/common/online_map.py`       | Map elements of a record from its lanelet2 map              |
+| `autoware_ml/anchors/`                              | Anchor recipes of the Sparse4D, motion and online map heads |
+| `autoware_ml/ops/deformable_aggregation/`           | Sparse4D keypoint sampling export operators                 |
+| `autoware_ml/datamodule/streaming_data_module.py`   | Datamodule streaming the frames of every scenario           |
+| `autoware_ml/datamodule/common/motion.py`           | Agent tracks of a record                                    |
+| `autoware_ml/metrics/motion/`                       | Agent motion metrics                                        |
+| `autoware_ml/configs/tasks/multi/sparsedrive/`      | SparseDrive experiment configurations                       |
 
 ## Acknowledgment
 
@@ -74,7 +81,7 @@ The Sparse4D head was ported from the official Sparse4D project by Horizon Robot
 - License: MIT
 - Paper: Lin, Xuewu, et al. "Sparse4D v3: Advancing End-to-End 3D Detection and Tracking." arXiv, 2023.
 
-The motion head was ported from the official SparseDrive project.
+The motion head and the online map blocks were ported from the official SparseDrive project.
 
 <!-- cspell:ignore Wenchao -->
 - Repository: <https://github.com/swc-17/SparseDrive>
